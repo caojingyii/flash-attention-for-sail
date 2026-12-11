@@ -20,6 +20,8 @@
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
 #ifdef USE_PPU
+#include <cstdlib>
+#include <cstring>
 #include "qsa/tile_scheduler.hpp"
 #endif
 #ifndef FLASHATTENTION_DISABLE_SM90
@@ -34,6 +36,15 @@
 
 using namespace cute;
 
+#ifdef USE_PPU
+namespace flash {
+inline bool bf16_skip_rescale_disabled() {
+    const char* value = std::getenv("FA3_DISABLE_BF16_SKIP_RESCALE");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+}  // namespace flash
+#endif
+
 template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element, typename ElementOut,
 #if defined(USE_PPU) && USE_AIU
           bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool PagedKVNonTMA, bool PagedKVAiu, int kBlockNPagedPerAiuLoad_, bool AppendKV, bool HasQv,   // PagedKVNonTMA means PagedKV for PPU
@@ -42,7 +53,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
 #endif
 #ifdef USE_PPU
           bool PackGQA, bool Split, bool V_colmajor, bool kBlockM128, bool kBlockM16, bool kBlockN16, bool Is_QSA=false
-          , class QsaConfig = flash::QsaConfig
+          , class QsaConfig = flash::QsaConfig, bool DisableSkipRescale = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor>
@@ -108,12 +119,29 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #if defined(USE_PPU) && USE_AIU
     static constexpr int kBlockNPagedPerAiuLoad = kBlockN % kBlockNPagedPerAiuLoad_ == 0 ? kBlockNPagedPerAiuLoad_ : 16;   // kBlockNPagedPerAiuLoad_ = 64 or 16
     using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, PagedKVAiu, kBlockNPagedPerAiuLoad, AppendKV, PackGQA, Split, ElementS, Is_QSA
-            , QsaConfig
+            , QsaConfig, DisableSkipRescale
             >;
 #else
     using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split, ElementS, Is_QSA
             , QsaConfig
+#ifdef USE_PPU
+            , DisableSkipRescale
+#endif
             >;
+#endif
+#ifdef USE_PPU
+    // Select the compiled mainloop on the host, outside the device KV loop.
+    if constexpr (cute::is_same_v<Element, cutlass::bfloat16_t> && CollectiveMainloop::FA4SkipRescaleO) {
+        if (flash::bf16_skip_rescale_disabled()) {
+            return run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, Element, ElementOut,
+                Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA,
+#if USE_AIU
+                PagedKVAiu, kBlockNPagedPerAiuLoad_,
+#endif
+                AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
+                Is_QSA, QsaConfig, true /*DisableSkipRescale*/>(params, stream);
+        }
+    }
 #endif
 #endif
 #if defined(USE_PPU)
